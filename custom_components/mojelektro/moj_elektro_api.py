@@ -2,9 +2,12 @@ from datetime import datetime, timedelta, date
 import json
 import aiohttp
 import logging
+
+from typing import Any
 from dateutil import parser
 
 from .const import SETUP_TAG_15_ARRAY, SETUP_TAG_ARRAY, READING_TYPE_ARRAY, SETUP_TAG_BLOCKS_ARRAY
+from .yearly import RegisterFetch, build_meter_readings_url, reading_error_code
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -24,14 +27,26 @@ class MojElektroApi:
         self.first_load = None
 
 
-    async def validate_token(self):
-        """Validate the token by using the getMeterReadings method."""
+    async def validate_token(self, today: date) -> str | None:
+        """None when the readings call for ``today`` returns HTTP 200.
+
+        ``today`` is the Home Assistant local date. A 401 is ``invalid_auth``.
+        A 403 is ``forbidden``. Timeouts, client errors, and other HTTP
+        statuses are ``cannot_connect``.
+        """
+
         try:
-            validate = await self.getData()
-            return validate is not None
-        except Exception as e:
-            _LOGGER.error(f"Error during token validation: {e}")
-            return False
+            fetched = await self.get_register_blocks(today, today)
+        except Exception as err:
+            _LOGGER.error("Token check failed (%s)", type(err).__name__)
+            return "cannot_connect"
+        if fetched.status == 200 and isinstance(fetched.blocks, list):
+            return None
+        if fetched.status == 401:
+            return "invalid_auth"
+        if fetched.status == 403:
+            return "forbidden"
+        return "cannot_connect"
 
 
     async def getMeterReadings(self, rType=None):
@@ -45,12 +60,38 @@ class MojElektroApi:
                     data = await response.json()
                     _LOGGER.debug(data)
                     return data.get('intervalBlocks') if 'intervalBlocks' in data else None
-                else:
-                    _LOGGER.error(f"HTTP error {response.status} when getting meter readings.")
+                if response.status == 401:
+                    _LOGGER.error(
+                        "HTTP 401 when getting meter readings for meter %s",
+                        self.meter_id,
+                    )
                     return None
+                _LOGGER.error(
+                    "HTTP error %s when getting meter readings for meter %s",
+                    response.status,
+                    self.meter_id,
+                )
+                return None
         except aiohttp.ClientError as e:
             _LOGGER.error(f"Error making API call: {e}")
             return None
+
+
+    async def get_register_blocks(self, start: date, end: date) -> RegisterFetch:
+        """GET one short register window. Does not touch the quarter-hour cache."""
+
+        url = build_meter_readings_url(self.meter_id, start, end)
+        headers = {"accept": "application/json", "X-API-TOKEN": self.token}
+        timeout = aiohttp.ClientTimeout(total=60)
+        try:
+            async with self.session.get(url, headers=headers, timeout=timeout) as response:
+                return await _register_fetch_from_response(response)
+        except Exception as err:
+            _LOGGER.warning(
+                "Yearly meter-readings request failed (%s)",
+                type(err).__name__,
+            )
+            return RegisterFetch(status=None, blocks=None, error_code=None, retry_after=None)
 
 
     async def getData(self):
@@ -460,3 +501,42 @@ class MojElektroApi:
         
         # Default tariff if none of the conditions above are met
         return 0
+
+
+async def _register_fetch_from_response(response: Any) -> RegisterFetch:
+    """Map one HTTP response to a RegisterFetch. Always reads the body."""
+
+    status = response.status
+    payload = await _read_json_payload(response)
+    if status == 200:
+        blocks = payload.get("intervalBlocks") if isinstance(payload, dict) else None
+        if isinstance(blocks, list):
+            return RegisterFetch(status=200, blocks=blocks, error_code=None, retry_after=None)
+        _LOGGER.warning("Yearly meter-readings status %s error_code %s", status, None)
+        return RegisterFetch(status=200, blocks=None, error_code=None, retry_after=None)
+    error_code = reading_error_code(payload)
+    retry_after = None
+    if status == 429:
+        retry_after = response.headers.get("Retry-After")
+        _LOGGER.debug("Yearly meter-readings status %s error_code %s", status, error_code)
+    else:
+        _LOGGER.warning("Yearly meter-readings status %s error_code %s", status, error_code)
+    return RegisterFetch(
+        status=status,
+        blocks=None,
+        error_code=error_code,
+        retry_after=retry_after,
+    )
+
+
+async def _read_json_payload(response: Any) -> object:
+    try:
+        return await response.json(content_type=None)
+    except Exception:
+        read = getattr(response, "read", None)
+        if read is not None:
+            try:
+                await read()
+            except Exception:
+                return None
+        return None
