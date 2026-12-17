@@ -12,15 +12,24 @@
 		"data_description": {
           "decimal": "Leave empty for default (4) or enter decimal places for energy sensors (0-10)."
         }
+      },
+      "reauth_confirm": {
+        "title": "Reauthenticate Moj Elektro",
+        "description": "The token was rejected. Enter a new token.",
+        "data": {
+          "token": "Token"
+        }
       }
     },
     "error": {
-      "cannot_connect": "Failed to connect to the service, please check your credentials.",
+      "cannot_connect": "Failed to connect to the service.",
+      "forbidden": "The service refused access for this meter.",
       "invalid_auth": "Invalid authentication, please try again.",
       "unknown": "An unknown error occurred."
     },
     "abort": {
-      "already_configured": "This device is already configured."
+      "already_configured": "This device is already configured.",
+      "reauth_successful": "Reauthentication successful."
     }
   }
 }
